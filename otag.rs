@@ -251,7 +251,7 @@ fn main() {
             if let Some(e) = input[pos..].find("</print>") {
                 let inner = &input[pos + 7..pos + e];
                 let out = expand_vars(inner, &vars);
-                println!("\x1b[33mprint\x1b[0m \x1b[37m{}\x1b[0m", out.trim());
+                println!("{}", out.trim());
                 pos = pos + e + 8;
                 continue;
             } else { error("SIN_CIERRE", "abriste <print> pero no cerraste </print>"); break; }
