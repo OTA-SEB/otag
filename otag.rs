@@ -1,313 +1,283 @@
 use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::process::Command;
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::process::{self, Command};
 
-fn error(code: &str, msg: &str) {
-    println!("\x1b[31merror\x1b[0m \x1b[2;31m{{code={} mensaje={}}}\x1b[0m", code, msg);
+type Fail = (&'static str, String);
+type Vars = HashMap<String, String>;
+
+fn fail<T>(code: &'static str, msg: impl Into<String>) -> Result<T, Fail> {
+    Err((code, msg.into()))
 }
 
-fn get_attr(tag: &str, name: &str) -> String {
-    let needle = format!("{}=\"", name);
-    if let Some(start) = tag.find(&needle) {
-        let rest = &tag[start + needle.len()..];
-        if let Some(end) = rest.find('"') {
-            return rest[..end].to_string();
+/// Una sola pasada: el valor insertado no se vuelve a expandir.
+fn expand_vars(text: &str, vars: &Vars) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<$") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match rest.find('>').and_then(|e| vars.get(&rest[2..e]).map(|v| (e, v))) {
+            Some((e, v)) => { out.push_str(v); rest = &rest[e + 1..]; }
+            None => { out.push_str("<$"); rest = &rest[2..]; }
         }
     }
-    String::new()
-}
-
-fn expand_vars(text: &str, vars: &HashMap<String, String>) -> String {
-    let mut out = text.to_string();
-    let mut keys: Vec<&String> = vars.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()));
-    for k in keys {
-        let v = &vars[k];
-        out = out.replace(&format!("<${}>", k), v);
-    }
+    out.push_str(rest);
     out
 }
 
-fn run_exec(cmd: &str) -> String {
-    let output = if cfg!(target_os = "windows") {
-        Command::new("powershell").arg("-Command").arg(cmd).output()
-    } else {
-        Command::new("sh").arg("-c").arg(cmd).output()
-    };
-
-    if let Ok(o) = output {
-        let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-        s.push_str(&String::from_utf8_lossy(&o.stderr));
-        return s.trim_end().to_string();
+/// Posición del '>' que cierra el tag, ignorando los que van entre comillas.
+fn tag_end(s: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return Some(i),
+            _ => {}
+        }
     }
-    String::new()
-}
-
-fn read_file(path: &str) -> String { fs::read_to_string(path).unwrap_or_default() }
-
-fn parse_hex(s: &str) -> Option<Vec<u8>> {
-    let t = s.trim();
-    if t.is_empty() { return Some(Vec::new()); }
-    let mut out = Vec::new();
-    for part in t.split_whitespace() {
-        let b = u8::from_str_radix(part, 16).ok()?;
-        out.push(b);
-    }
-    Some(out)
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ")
-}
-
-fn read_file_bytes(path: &str) -> Vec<u8> { fs::read(path).unwrap_or_default() }
-
-fn parse_part_int(s: &str) -> Option<Option<i64>> {
-    if s.is_empty() { return Some(None); }
-    if let Ok(v) = s.parse::<i64>() { return Some(Some(v)); }
     None
 }
 
-fn apply_part(content: &str, part: &str) -> Result<String, String> {
-    let parts: Vec<&str> = part.split(':').collect();
-    if parts.len() != 2 { return Err(format!("part debe ser inicio:fin como 0:100, recibi {}", part)); }
-    let a = parts[0].trim();
-    let b = parts[1].trim();
-    if !a.is_empty() && a.parse::<i64>().is_err() { return Err(format!("part invalido {}, inicio debe ser entero o vacio", part)); }
-    if !b.is_empty() && b.parse::<i64>().is_err() { return Err(format!("part invalido {}, fin debe ser entero o vacio", part)); }
-    let lines: Vec<&str> = content.lines().collect();
-    let len = lines.len() as i64;
-    let resolve = |v: Option<i64>, def: i64| -> i64 {
-        match v { None => def, Some(x) => if x < 0 { (len + x).max(0) } else { x.min(len) } }
-    };
-    let start = resolve(parse_part_int(a).unwrap(), 0);
-    let end = resolve(parse_part_int(b).unwrap(), len);
-    if start >= end { return Ok(String::new()); }
-    Ok(lines[start as usize..end as usize].join("\n"))
+fn get_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{}=\"", name);
+    let (i, _) = tag.match_indices(&needle).find(|(i, _)| tag[..*i].ends_with(char::is_whitespace))?;
+    let rest = &tag[i + needle.len()..];
+    rest.find('"').map(|e| rest[..e].to_string())
 }
 
-fn do_file(mode: &str, path: &str, content: Option<&str>) -> String {
-    let content = content.unwrap_or("");
-    let clean = content.trim_matches(|c| c == '\r' || c == '\n' || c == ' ');
-    let mode_low = mode.to_lowercase();
-    let is_binary = mode_low.contains('b');
-    let base = mode_low.replace("b", "").replace("t", "");
-    let write_text = |c: &str| fs::write(path, c);
-    let write_bytes = |b: &[u8]| fs::write(path, b);
-    if base == "r" {
-        if !std::path::Path::new(path).exists() { error("ARCHIVO_NO_EXISTE", &format!("el archivo {} no existe", path)); return String::new(); }
-        if is_binary { return bytes_to_hex(&read_file_bytes(path)); }
-        return read_file(path);
+fn block<'a>(s: &'a str, start: usize, close: &str) -> Result<(&'a str, usize), Fail> {
+    match s[start..].find(close) {
+        Some(e) => Ok((&s[start..start + e], start + e + close.len())),
+        None => fail("SIN_CIERRE", format!("falta {}", close)),
     }
-    if base == "w" {
-        if is_binary {
-            let bytes = match parse_hex(clean) { Some(b) => b, None => { error("HEX_INVALIDO", &format!("contenido binario invalido en {}: usa hex espacio hex, ej: FF 00 A1", path)); return String::new(); } };
-            if let Err(e) = write_bytes(&bytes) { error("NO_SE_PUDO_ESCRIBIR", &format!("no se pudo escribir {}: {}", path, e)); }
-            return String::new();
+}
+
+fn run_exec(cmd: &str) -> Result<String, Fail> {
+    let (shell, flag) = if cfg!(target_os = "windows") { ("powershell", "-Command") } else { ("sh", "-c") };
+    let o = Command::new(shell).arg(flag).arg(cmd).output()
+        .map_err(|e| ("COMANDO_FALLO", e.to_string()))?;
+    let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&o.stderr));
+    let s = s.trim_end().to_string();
+    if !o.status.success() {
+        return fail("COMANDO_FALLO", format!("{}: {}", o.status, s));
+    }
+    Ok(s)
+}
+
+fn parse_hex(s: &str) -> Result<Vec<u8>, Fail> {
+    s.split_whitespace()
+        .map(|p| u8::from_str_radix(p, 16)
+            .map_err(|_| ("HEX_INVALIDO", format!("byte invalido: {}", p))))
+        .collect()
+}
+
+fn read_as(path: &str, binary: bool) -> Result<String, Fail> {
+    let bytes = fs::read(path).map_err(|e| {
+        let code = if e.kind() == io::ErrorKind::NotFound { "ARCHIVO_NO_EXISTE" } else { "NO_SE_PUDO_LEER" };
+        (code, format!("{}: {}", path, e))
+    })?;
+    if binary {
+        return Ok(bytes.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" "));
+    }
+    String::from_utf8(bytes).map_err(|_| ("NO_ES_TEXTO", format!("{} no es UTF-8, usa modo b", path)))
+}
+
+#[derive(PartialEq)]
+enum Op { Keep, Replace, Append, New }
+
+fn base_mode(mode: &str) -> String {
+    mode.to_lowercase().replacen('b', "", 1).replacen('t', "", 1)
+}
+
+fn do_file(mode: &str, path: &str, content: &str) -> Result<String, Fail> {
+    let binary = mode.to_lowercase().contains('b');
+    // (leer antes, escritura, leer despues)
+    let (before, mut op, after) = match base_mode(mode).as_str() {
+        "r" => (true, Op::Keep, false),
+        "w" => (false, Op::Replace, false),
+        "a" => (false, Op::Append, false),
+        "x" => (false, Op::New, false),
+        "r+" | "rw" => (true, Op::Replace, false),
+        "ra" => (true, Op::Append, false),
+        "w+" => (false, Op::Replace, true),
+        "a+" => (false, Op::Append, true),
+        "x+" => (false, Op::New, true),
+        _ => return fail("MODO_NO_SOPORTADO", format!("modo {} no soportado", mode)),
+    };
+    // r+ y rw sin contenido solo leen: nunca vacian el archivo
+    if before && op == Op::Replace && content.trim().is_empty() {
+        op = Op::Keep;
+    }
+    // se valida el contenido antes de tocar el disco
+    let data = if op == Op::Keep {
+        Vec::new()
+    } else if binary {
+        parse_hex(content)?
+    } else if op == Op::Append {
+        content.as_bytes().to_vec()
+    } else {
+        content.trim_matches(|c| c == '\r' || c == '\n' || c == ' ').as_bytes().to_vec()
+    };
+    let old = if before { read_as(path, binary)? } else { String::new() };
+    let written = match op {
+        Op::Keep => Ok(()),
+        Op::Replace => fs::write(path, &data),
+        Op::Append => OpenOptions::new().append(true).create(true).open(path)
+            .and_then(|mut f| f.write_all(&data)),
+        Op::New => OpenOptions::new().write(true).create_new(true).open(path)
+            .and_then(|mut f| f.write_all(&data)),
+    };
+    written.map_err(|e| {
+        let code = if e.kind() == io::ErrorKind::AlreadyExists { "ARCHIVO_YA_EXISTE" } else { "NO_SE_PUDO_ESCRIBIR" };
+        (code, format!("{}: {}", path, e))
+    })?;
+    if after { read_as(path, binary) } else { Ok(old) }
+}
+
+fn apply_part(content: &str, part: &str) -> Result<String, Fail> {
+    let lines: Vec<&str> = content.lines().collect();
+    let len = lines.len() as i64;
+    let index = |s: &str, default: i64| -> Result<usize, Fail> {
+        let s = s.trim();
+        if s.is_empty() { return Ok(default as usize); }
+        let x: i64 = s.parse().map_err(|_| ("PART_INVALIDO", format!("no es entero: {}", s)))?;
+        Ok(if x < 0 { len.saturating_add(x).max(0) } else { x.min(len) } as usize)
+    };
+    let (a, b) = match part.split_once(':') {
+        Some(p) => p,
+        None => return fail("PART_INVALIDO", "part debe ser inicio:fin"),
+    };
+    let (start, end) = (index(a, 0)?, index(b, len)?);
+    Ok(if start < end { lines[start..end].join("\n") } else { String::new() })
+}
+
+/// Ejecuta print, exec o file si `s` empieza con uno: (bytes usados, tipo, salida).
+fn run_tag(s: &str, vars: &Vars) -> Result<Option<(usize, &'static str, String)>, Fail> {
+    if s.starts_with("<print>") {
+        let (inner, used) = block(s, 7, "</print>")?;
+        return Ok(Some((used, "print", expand_vars(inner, vars))));
+    }
+    if s.starts_with("<exec>") {
+        let (inner, used) = block(s, 6, "</exec>")?;
+        return Ok(Some((used, "exec", run_exec(&expand_vars(inner, vars))?)));
+    }
+    if !s.starts_with("<file=") {
+        return Ok(None);
+    }
+    let e = match tag_end(s) { Some(e) => e, None => return fail("SIN_CIERRE", "falta > en file") };
+    let tag = &s[..e];
+    let mode = match tag.strip_prefix("<file=\"").and_then(|r| r.split_once('"')) {
+        Some((m, _)) => m,
+        None => return fail("FALTA_ATTR", "file necesita modo, ej: <file=\"r\" ...>"),
+    };
+    let path = expand_vars(&get_attr(tag, "path").unwrap_or_default(), vars);
+    if path.is_empty() { return fail("FALTA_ATTR", "file necesita path"); }
+    let (content, used) = if base_mode(mode) == "r" {
+        let mut used = e + 1;
+        let rest = &s[used..];
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("</file>") { used += rest.len() - trimmed.len() + 7; }
+        (String::new(), used)
+    } else {
+        let (inner, used) = block(s, e + 1, "</file>")?;
+        (expand_vars(inner, vars), used)
+    };
+    let mut out = do_file(mode, &path, &content)?;
+    if let Some(part) = get_attr(tag, "part") {
+        out = apply_part(&out, &expand_vars(&part, vars))?;
+    }
+    Ok(Some((used, "file", out)))
+}
+
+/// Los tags se buscan en el texto original: el valor de una variable nunca se ejecuta como tag.
+fn capture(mut rest: &str, vars: &Vars) -> Result<String, Fail> {
+    let mut out = String::new();
+    loop {
+        let next = ["<print>", "<exec>", "<file="].iter().filter_map(|t| rest.find(*t)).min();
+        let i = match next { Some(i) => i, None => break };
+        out.push_str(&expand_vars(&rest[..i], vars));
+        rest = &rest[i..];
+        if let Some((used, _, result)) = run_tag(rest, vars)? {
+            out.push_str(&result);
+            rest = &rest[used..];
         }
-        if let Err(e) = write_text(clean) { error("NO_SE_PUDO_ESCRIBIR", &format!("no se pudo escribir {}: {}", path, e)); return String::new(); }
-        return String::new();
     }
-    if base == "a" {
-        if is_binary {
-            let mut old = read_file_bytes(path);
-            let add = match parse_hex(content) { Some(b) => b, None => { error("HEX_INVALIDO", &format!("contenido binario invalido en {}: usa hex espacio hex, ej: FF 00 A1", path)); return String::new(); } };
-            old.extend(add);
-            if let Err(e) = write_bytes(&old) { error("NO_SE_PUDO_ESCRIBIR", &format!("no se pudo escribir {}: {}", path, e)); }
-            return String::new();
+    out.push_str(&expand_vars(rest, vars));
+    Ok(out.trim().to_string())
+}
+
+fn run(mut rest: &str) -> Result<(), Fail> {
+    let mut vars = Vars::new();
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            let (_, used) = block(rest, 4, "-->")?;
+            rest = &rest[used..];
+            continue;
         }
-        let mut old = read_file(path);
-        old.push_str(content);
-        if let Err(e) = write_text(&old) { error("NO_SE_PUDO_ESCRIBIR", &format!("no se pudo escribir {}: {}", path, e)); return String::new(); }
-        return String::new();
-    }
-    if base == "x" {
-        if std::path::Path::new(path).exists() { error("ARCHIVO_YA_EXISTE", &format!("el archivo {} ya existe, x no lo sobreescribe", path)); return String::new(); }
-        if is_binary { let bytes = match parse_hex(clean) { Some(b) => b, None => { error("HEX_INVALIDO", &format!("contenido binario invalido en {}: usa hex espacio hex, ej: FF 00 A1", path)); return String::new(); } }; let _ = write_bytes(&bytes); } else { let _ = write_text(clean); }
-        return String::new();
-    }
-    if base.starts_with('r') && base.len() == 2 {
-        if !std::path::Path::new(path).exists() { error("ARCHIVO_NO_EXISTE", &format!("el archivo {} no existe", path)); return String::new(); }
-        let old_str = if is_binary { bytes_to_hex(&read_file_bytes(path)) } else { read_file(path) };
-        let old_bytes = if is_binary { read_file_bytes(path) } else { Vec::new() };
-        let second = base.chars().nth(1).unwrap();
-        match second {
-            'w' => { if is_binary { if let Some(b) = parse_hex(clean) { let _ = write_bytes(&b); } else { error("HEX_INVALIDO", "usa hex espacio hex, ej: FF 00 A1"); } } else { let _ = write_text(clean); } }
-            'a' => { if is_binary { let mut o = old_bytes; if let Some(b) = parse_hex(content) { o.extend(b); let _ = write_bytes(&o); } else { error("HEX_INVALIDO", "usa hex espacio hex, ej: FF 00 A1"); } } else { let mut o = old_str.clone(); o.push_str(content); let _ = write_text(&o); } }
-            'x' => { error("ARCHIVO_YA_EXISTE", &format!("el archivo {} ya existe", path)); }
-            '+' => { if is_binary { if let Some(b) = parse_hex(clean) { let _ = write_bytes(&b); } } else { let _ = write_text(clean); } }
-            _ => { error("MODO_NO_SOPORTADO", &format!("modo {} no soportado", mode)); }
+        if rest.starts_with("</") {
+            return fail("CIERRE_SIN_APERTURA", "hay un cierre sin apertura");
         }
-        return old_str;
-    }
-    if base.ends_with('+') && base.len() == 2 {
-        let first = base.chars().next().unwrap();
-        match first {
-            'w' => { if is_binary { if let Some(b) = parse_hex(clean) { let _ = write_bytes(&b); } else { error("HEX_INVALIDO", "usa hex espacio hex, ej: FF 00 A1"); } } else { let _ = write_text(clean); } }
-            'a' => { if is_binary { let mut old = read_file_bytes(path); if let Some(b) = parse_hex(content) { old.extend(b); let _ = write_bytes(&old); } } else { let mut old = read_file(path); old.push_str(content); let _ = write_text(&old); } }
-            'x' => { if std::path::Path::new(path).exists() { error("ARCHIVO_YA_EXISTE", &format!("el archivo {} ya existe", path)); } else { if is_binary { if let Some(b) = parse_hex(clean) { let _ = write_bytes(&b); } } else { let _ = write_text(clean); } } }
-            'r' => { if is_binary { if let Some(b) = parse_hex(clean) { let _ = write_bytes(&b); } } else { let _ = write_text(clean); } }
-            _ => { error("MODO_NO_SOPORTADO", &format!("modo {} no soportado", mode)); }
+        if let Some((used, kind, out)) = run_tag(rest, &vars)? {
+            if kind == "print" {
+                println!("{}", out.trim());
+            } else if !out.is_empty() {
+                println!("\x1b[33m{}\x1b[0m \x1b[37m{}\x1b[0m", kind, out);
+            }
+            rest = &rest[used..];
+            continue;
         }
-        if is_binary { return bytes_to_hex(&read_file_bytes(path)); }
-        return read_file(path);
+        if rest.starts_with("<var>") || rest.strip_prefix("<var").map_or(false, |r| r.starts_with(char::is_whitespace)) {
+            let e = match rest.find('>') { Some(e) => e, None => return fail("SIN_CIERRE", "falta > en var") };
+            let name = rest[4..e].trim();
+            if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '=' || c == '"') {
+                return fail("FALTA_ATTR", "var necesita un solo nombre");
+            }
+            let (inner, used) = block(rest, e + 1, "</var>")?;
+            let value = capture(inner, &vars)?;
+            vars.insert(name.to_string(), value);
+            rest = &rest[used..];
+            continue;
+        }
+        if rest.starts_with("<return>") {
+            let (inner, _) = block(rest, 8, "</return>")?;
+            println!("\x1b[32mreturn\x1b[0m \x1b[34m{{{}}}\x1b[0m", expand_vars(inner, &vars).trim());
+            return Ok(());
+        }
+        if rest.starts_with('<') {
+            return fail("TAG_DESCONOCIDO", "solo existen var, print, file, exec, return");
+        }
+        let n = rest.chars().next().map_or(1, char::len_utf8);
+        rest = &rest[n..];
     }
-    error("MODO_NO_SOPORTADO", &format!("modo {} no soportado", mode));
-    String::new()
+    Ok(())
+}
+
+fn report((code, msg): Fail) -> ! {
+    eprintln!("\x1b[31merror\x1b[0m \x1b[2;31m{{code={} mensaje={}}}\x1b[0m", code, msg);
+    process::exit(1);
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut input = String::new();
-    for i in 0..args.len() { if args[i] == "-e" && i + 1 < args.len() { input = args[i + 1].clone(); } }
-    if input.is_empty() { let _ = io::stdin().read_to_string(&mut input); }
-    input = input.trim_start_matches('\u{feff}').to_string();
-    if input.is_empty() { return; }
-    input = input.trim().to_string();
-    if input.starts_with("<ota>") { input = input[5..].to_string(); }
-    if input.trim_end().ends_with("</ota>") { let trimmed = input.trim_end(); input = trimmed[..trimmed.len() - 6].to_string(); }
-    input = input.trim().to_string();
-    if input.is_empty() { return; }
-    let mut vars: HashMap<String, String> = HashMap::new();
-    let mut pos = 0;
-    while pos < input.len() {
-        if input[pos..].starts_with("<!--") {
-            if let Some(end) = input[pos..].find("-->") { pos = pos + end + 3; continue; } else { error("SIN_CIERRE", "abriste <!-- pero no cerraste -->"); break; }
+    let mut input = match args.iter().position(|a| a == "-e") {
+        Some(i) => match args.get(i + 1) {
+            Some(code) => code.clone(),
+            None => report(("FALTA_ATTR", "-e necesita codigo".to_string())),
+        },
+        None => String::new(),
+    };
+    if input.is_empty() {
+        if let Err(e) = io::stdin().read_to_string(&mut input) {
+            report(("NO_SE_PUDO_LEER", e.to_string()));
         }
-        if input[pos..].starts_with("</") {
-            let mut nombre = String::new();
-            for c in input[pos+2..].chars() { if c == '>' { break; } nombre.push(c); }
-            error("CIERRE_SIN_APERTURA", &format!("encontre </{}> sin haber abierto <{}>", nombre, nombre));
-            break;
-        }
-        if input[pos..].starts_with("<") {
-            let conocidos = ["<var ", "<var>", "<print>", "<file=", "<exec>", "<return>"];
-            let es_conocido = conocidos.iter().any(|t| input[pos..].starts_with(t));
-            if !es_conocido {
-                let mut nombre = String::new();
-                for c in input[pos+1..].chars() { if c == '>' || c == ' ' || c == '=' { break; } nombre.push(c); }
-                error("TAG_DESCONOCIDO", &format!("tag <{}> no existe. Solo existen var, print, file, exec, return", nombre));
-                break;
-            }
-        }
-        if input[pos..].starts_with("<var ") || input[pos..].starts_with("<var>") {
-            if let Some(tag_end) = input[pos..].find('>') {
-                let tag = &input[pos..pos + tag_end];
-                let name = tag.trim_start_matches("<var").trim().to_string();
-                if name.is_empty() { error("FALTA_ATTR", "var necesita nombre. Ejemplo <var waos>..."); break; }
-                if name.contains(' ') || name.contains('=') || name.contains('"') { error("FALTA_ATTR", "var necesita un solo nombre. Ejemplo <var waos>..."); break; }
-                let content_start = pos + tag_end + 1;
-                if let Some(e) = input[content_start..].find("</var>") {
-                    let inner = &input[content_start..content_start + e];
-                    let inner_expanded = expand_vars(inner, &vars);
-                    let mut captured = String::new();
-                    if inner_expanded.contains("<print>") {
-                        if let Some(s) = inner_expanded.find("<print>") {
-                            if let Some(e2) = inner_expanded[s..].find("</print>") {
-                                captured = inner_expanded[s + 7..s + e2].trim().to_string();
-                            } else { error("SIN_CIERRE", "abriste <print> dentro de var pero no cerraste </print>"); break; }
-                        }
-                    } else if inner_expanded.contains("<file=") {
-                        if let Some(fpos) = inner_expanded.find("<file=") {
-                            if let Some(ftag_end) = inner_expanded[fpos..].find('>') {
-                                let ftag = &inner_expanded[fpos..fpos + ftag_end];
-                                let fmode = if let Some(s) = ftag.find("=\"") { let r = &ftag[s + 2..]; r[..r.find('"').unwrap_or(0)].to_string() } else { String::new() };
-                                if fmode.is_empty() { error("FALTA_ATTR", "file dentro de var necesita modo. Ejemplo <file=\"r\" path=\"...\">"); break; }
-                                let fpath = expand_vars(&get_attr(ftag, "path"), &vars);
-                                let fpart = expand_vars(&get_attr(ftag, "part"), &vars);
-                                if fpath.is_empty() { error("FALTA_ATTR", "file necesita path=... Ejemplo <file=\"r\" path=\"webi.html\">"); break; }
-                                let fmode_low = fmode.to_lowercase();
-                                let is_read_only = fmode_low.replace("b","").replace("t","") == "r";
-                                if is_read_only {
-                                    captured = do_file(&fmode_low, &fpath, None);
-                                    if !fpart.is_empty() {
-                                        match apply_part(&captured, &fpart) {
-                                            Ok(v) => captured = v,
-                                            Err(m) => { error("PART_INVALIDO", &m); break; }
-                                        }
-                                    }
-                                } else {
-                                    if let Some(fe) = inner_expanded[fpos..].find("</file>") {
-                                        let content_start_file = fpos + ftag_end + 1;
-                                        let file_content = &inner_expanded[content_start_file..fpos + fe];
-                                        captured = do_file(&fmode_low, &fpath, Some(file_content));
-                                    } else { error("SIN_CIERRE", "abriste <file> dentro de var pero no cerraste </file>"); break; }
-                                }
-                            } else { error("SIN_CIERRE", "abriste <file> dentro de var pero no cerraste >"); break; }
-                        }
-                    } else if inner_expanded.contains("<exec>") {
-                        if let Some(s) = inner_expanded.find("<exec>") {
-                            if let Some(e2) = inner_expanded[s..].find("</exec>") {
-                                let cmd = &inner_expanded[s + 6..s + e2];
-                                captured = run_exec(cmd);
-                            } else { error("SIN_CIERRE", "abriste <exec> dentro de var pero no cerraste </exec>"); break; }
-                        }
-                    } else {
-                        captured = inner_expanded.trim().to_string();
-                    }
-                    vars.insert(name, captured);
-                    pos = content_start + e + 6;
-                    continue;
-                } else { error("SIN_CIERRE", "abriste <var> pero no cerraste </var>"); break; }
-            } else { error("SIN_CIERRE", "abriste <var> pero no cerraste >"); break; }
-        }
-        if input[pos..].starts_with("<print>") {
-            if let Some(e) = input[pos..].find("</print>") {
-                let inner = &input[pos + 7..pos + e];
-                let out = expand_vars(inner, &vars);
-                println!("{}", out.trim());
-                pos = pos + e + 8;
-                continue;
-            } else { error("SIN_CIERRE", "abriste <print> pero no cerraste </print>"); break; }
-        }
-        if input[pos..].starts_with("<file=") {
-            if let Some(tag_end) = input[pos..].find('>') {
-                let ftag = &input[pos..pos + tag_end];
-                let fmode = if let Some(s) = ftag.find("=\"") { let r = &ftag[s + 2..]; r[..r.find('"').unwrap_or(0)].to_string() } else { String::new() };
-                let fpath = expand_vars(&get_attr(ftag, "path"), &vars);
-                let fpart = expand_vars(&get_attr(ftag, "part"), &vars);
-                let fmode_low = fmode.to_lowercase();
-                let is_read_only = fmode_low.replace("b","").replace("t","") == "r";
-                if is_read_only {
-                    let mut out = do_file(&fmode_low, &fpath, None);
-                    if !fpart.is_empty() {
-                        match apply_part(&out, &fpart) { Ok(v) => out = v, Err(m) => { error("PART_INVALIDO", &m); break; } }
-                    }
-                    if !out.is_empty() { println!("\x1b[33mfile\x1b[0m \x1b[37m{}\x1b[0m", out); }
-                    pos = pos + tag_end + 1;
-                    if input[pos..].starts_with("</file>") { pos += 7; }
-                    continue;
-                } else {
-                    if let Some(fe) = input[pos..].find("</file>") {
-                        let content = &input[pos + tag_end + 1..pos + fe];
-                        let expanded = expand_vars(content, &vars);
-                        let _ = do_file(&fmode_low, &fpath, Some(&expanded));
-                        pos = pos + fe + 7;
-                        continue;
-                    } else { error("SIN_CIERRE", "abriste <file> pero no cerraste </file>"); break; }
-                }
-            } else { error("SIN_CIERRE", "abriste <file> pero no cerraste >"); break; }
-        }
-        if input[pos..].starts_with("<exec>") {
-            if let Some(e) = input[pos..].find("</exec>") {
-                let cmd = &input[pos + 6..pos + e];
-                let expanded = expand_vars(cmd, &vars);
-                let out = run_exec(&expanded);
-                if !out.is_empty() { println!("\x1b[33mexec\x1b[0m \x1b[37m{}\x1b[0m", out); }
-                pos = pos + e + 7;
-                continue;
-            } else { error("SIN_CIERRE", "abriste <exec> pero no cerraste </exec>"); break; }
-        }
-        if input[pos..].starts_with("<return>") {
-            if let Some(e) = input[pos..].find("</return>") {
-                let inner = &input[pos + 8..pos + e];
-                let out = expand_vars(inner, &vars);
-                println!("\x1b[32mreturn\x1b[0m \x1b[34m{{{}}}\x1b[0m", out.trim());
-                break;
-            } else { error("SIN_CIERRE", "abriste <return> pero no cerraste </return>"); break; }
-        }
-        pos += 1;
+    }
+    let mut code = input.trim_start_matches('\u{feff}').trim();
+    code = code.strip_prefix("<ota>").unwrap_or(code);
+    code = code.strip_suffix("</ota>").unwrap_or(code).trim();
+    if let Err(e) = run(code) {
+        report(e);
     }
 }
