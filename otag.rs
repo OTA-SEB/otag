@@ -31,7 +31,13 @@ fn expand_vars(text: &str, vars: &HashMap<String, String>) -> String {
 }
 
 fn run_exec(cmd: &str) -> String {
-    if let Ok(o) = Command::new("powershell").arg("-Command").arg(cmd).output() {
+    let output = if cfg!(target_os = "windows") {
+        Command::new("powershell").arg("-Command").arg(cmd).output()
+    } else {
+        Command::new("sh").arg("-c").arg(cmd).output()
+    };
+
+    if let Ok(o) = output {
         let mut s = String::from_utf8_lossy(&o.stdout).to_string();
         s.push_str(&String::from_utf8_lossy(&o.stderr));
         return s.trim_end().to_string();
